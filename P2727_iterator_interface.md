@@ -1,6 +1,6 @@
 ---
 title: "`std::iterator_interface`"
-document: D2727R5
+document: D2727R6
 date: 2022-06-18
 audience:
   - LEWG
@@ -45,6 +45,10 @@ reflector discussion:
 ## Changes since R4
 
 - Minor pre-LWG wording fixes.  Thanks to Steve Downy for pointing them out!
+
+## Changes since R5
+
+- Complete re-design, based on C++29 reflection proposals.
 
 # Motivation
 
@@ -222,9 +226,12 @@ private:
 
 ### After
 ```c++
-struct repeated_chars_iterator :
-    std::iterator_interface<std::random_access_iterator_tag, char, char>
+struct [[=boost::stl_interfaces::iterator_interface()]] repeated_chars_iterator
 {
+    using iterator_concept = std::random_access_iterator_tag;
+    using reference = char;
+    using difference_type = std::ptrdiff_t;
+
     constexpr repeated_chars_iterator() :
         first_(nullptr),
         size_(0),
@@ -307,7 +314,8 @@ iterators used within the `views::concat` implementation.  What if there
 isn't?  What if the `value_type`s of the various ranges you pass to `concat()`
 are essentially compatible, but nevertheless have no common reference type?
 
-For example, what if I want to concatenate two ranges, one of which is a range of `int` and the other of which is a range of:
+For example, what if I want to concatenate two ranges, one of which is a range
+of `int` and the other of which is a range of:
 
 ```cpp
 struct my_int
@@ -345,17 +353,16 @@ None of the views proposed for the standard has ever supported projections.  I
 don't consider this a defect; it's probably the wrong kind of customization
 for a general-purpose view.  So, what to do?  Write an iterator that fits this
 one-off, special case, of course!  Using
-[Boost.STLInterfaces](https://github.com/boostorg/stl_interfaces), an
-implementation of everything in this proposal and more, I wrote something like
-this iterator.  To keep all the Unicode-y bits out of our way, I'm showing the
-`int`/`my_int` analogous solution.
+[Boost.STLInterfaces](https://github.com/boostorg/stl_interfaces), I wrote
+something like this iterator.  To keep all the Unicode-y bits out of our way,
+I'm showing the `int`/`my_int` analogous solution.
 
 ```cpp
 template<typename T, typename Proj, typename R1, typename R2>
-struct concat_iter : boost::stl_interfaces::proxy_iterator_interface<
-                         std::bidirectional_iterator_tag,
-                         T>
+struct [[=boost::stl_interfaces::proxy_iterator_interface]] concat_iter
 {
+    using iterator_concept = std::bidirectional_iterator_tag;
+
     using first_iterator = decltype(std::declval<R1 &>().begin());
     using second_iterator = decltype(std::declval<R2 &>().begin());
     struct end_tag{};
@@ -427,13 +434,6 @@ struct concat_iter : boost::stl_interfaces::proxy_iterator_interface<
                (lhs.in_r1_ ?
                 lhs.it1_ == rhs.it1_ : lhs.it2_ == rhs.it2_);
     }
-
-    using base_type =
-        boost::stl_interfaces::proxy_iterator_interface<
-            std::bidirectional_iterator_tag,
-            T>;
-    using base_type::operator++;
-    using base_type::operator--;
 
 private:
     first_iterator r1_last_;
@@ -528,10 +528,10 @@ For example, if we wanted to make a filtering iterator for something like
 
 ```cpp
 template<typename Pred>
-struct filtered_int_iterator : boost::stl_interfaces::iterator_interface<
-                                   std::forward_iterator_tag,
-                                   int>
+struct [[=boost::stl_interfaces::iterator_interface("it_")]] filtered_int_iterator
 {
+    using iterator_concept = std::forward_iterator_tag;
+
     filtered_int_iterator() : it_(nullptr) {}
     filtered_int_iterator(int * it, int * last, Pred pred) :
         it_(it),
@@ -554,12 +554,10 @@ struct filtered_int_iterator : boost::stl_interfaces::iterator_interface<
     int * base() const { return it_; }
 
 private:
-    // Provide access to base_reference.
-    friend boost::stl_interfaces::access;
-
-    // These functions are picked up by iterator_interface, and used to
-    // implement any operations that you don't define above.  They're not
-    // called base() so that they do not collide with the base() member above.
+    // base_reference() is picked up by iterator_interface, and used to
+    // implement any operations that you don't define above.  It's not
+    // called base() so that it doesn't not collide with the base() member
+    // above.
     constexpr decltype(auto) base_reference(this auto& self) noexcept
     { return self.it_; }
 
@@ -574,38 +572,140 @@ you could change it to take an `Iterator` template parameter instead, and
 after replacing `int*` with `Iterator` throughout, everything would "just
 work".
 
-# Proposed design
+# Rationale for the metaclass approach
 
-The proposal is to add a base template that will ease writing iterators, in
-the same way that `std::view_interface` eases the writing of views today.
+Previous versions of this paper used a CRTP base and, later, a base class that
+relied on deducing `this`, to introduce the members approporate for the
+category of iterator specified by the user.
 
-## Add `iterator_interface_access`
+This latest design relies instead on metaclass-based token sequence injection
+to introduce the desired members.  This provides several benefits.
 
-Before looking at the main `iterator_interface` template, we need to look at
-some of the bits that allow that template to function.  First,
-`iterator_interface_access`.  `iterator_interface_access` is used by the
-adaptation logic to get access to the underlying iterator being adapted, which
-is usually private.  The user just needs to friend `iterator_interface_access`
-from the iterator they write (just like the friend declaration in the
-`filtered_int_iterator` example above).
+## Increased deduction
+
+First, since the class's user-written members are all defined and visible,
+much of what was user-provided before can now be detected.
+
+::: tonytable
+
+### Previous CRTP apporach (R5)
+```cpp
+template<typename Pred>
+struct filtered_int_iterator :
+    boost::stl_interfaces::iterator_interface<
+        std::forward_iterator_tag,
+        int>
+{
+    // ...
+```
+
+## Metaclass-approach (R6)
+```cpp
+template<typename Pred>
+struct [[=boost::stl_interfaces::iterator_interface()]] filtered_int_iterator
+{
+    using iterator_concept = std::forward_iterator_tag;
+
+    // ...
+```
+
+:::
+
+Rather than asking the user to provide template arguments for `value_type`,
+`reference`, etc., they can be detected and/or deduced.  For instance,
+`reference` becomes whatever `operator*` returns.  `value_type` is just
+`std::remove_reference_t<reference>`, etc.  If one of these deductions is not
+what the user wants, they can just provide the corresponding alias directly in
+their code (e.g. `using value_type = double;`).  The only alias that cannot be
+deduced is `iterator_concept`, which the user must now specify as an alias; it
+was previously a template parameter to `iterator_interface`.
+
+## Better error checking
+
+Second, for a user iterator class `U`, the visibility of all the members means
+that `iterator_interface` can actually check whether the user provided all the
+operations required for their chosen category of iterator.  For instance, a
+bidirectional iterator requires operators `*`, `==`, `++` (prefix), and `--`
+(prefix), whereas a random access iterator requires operators `*`, `-`, and
+`+=`.  With the CRTP approach, leaving out one or more of the requierd
+operations would result in the usual spew of template instantiation stack
+errors.  The new approach allows the implementation to produce an error like,
+`"You did not provide, directly or via .base_reference(), the required operator* for bidirectional_iterator_tag."`.
+That is an actual error message produced by the
+[Boost.STLInterfaces](https://github.com/boostorg/stl_interfaces)
+implementation of the new design.
+
+## No more hiding member names
+
+Third, the previous iplementation suffered from name collisions between
+members defined in the derived class and members with the same name defined in
+the `iterator_interface`, the base (CTRP) class.  The most common example of
+this was `operator++`, which this user often provides (e.g. for a forward
+iterator), and `operator++(int)`, which `iterator_interface` provides.  Those
+these are different operations, they are both names `operator++`, and so the
+user-provided one in the derived class hides the `iterator_interface`-provided
+one.  The whole point of `iterator_interface` is to provide operations like
+this, and to make the user's life easier.  However, the user had to provide
+code like this as a workaround:
 
 ```cpp
-struct iterator_interface_access
-{
-  template<typename D>
-  static constexpr auto base(D& d) noexcept
-    -> decltype(d.base_reference())
-  {
-    return d.base_reference();
-  }
-  template<typename D>
-  static constexpr auto base(const D& d) noexcept
-    -> decltype(d.base_reference())
-  {
-    return d.base_reference();
-  }
-};
+    using base_type = boost::stl_interfaces::iterator_interface<
+        std::forward_iterator_tag,
+        int>;
+    using base_type::operator++;
 ```
+
+That is, the user must repeat the entire template-id of the base class, and
+write a `using` delcaration using that template-id.  It's about as much code
+as the user had to write to use `iterator_interface` to begin with.  This code
+is also easy to forget to add, and easily drifts away from the template-id
+used for the base class when the user makes changes.
+
+As of the R6 design, this `using` declaration is unnecessary.
+
+## No more free operator overloads
+
+Fourth, the previous implementation was required to define free operator
+overloads for operators `+`, `-`, `<=>`, `<`, `<=`, `>`, `>=`, and `==`.  They
+could not be hidden friends because they had to remain templates in order for
+their constraints to operate; their constraints were in terms of the
+availability of certain operations, all of which were not known within the
+class definition, due to the use of CRTP.  As of the R6 design, these
+operations can all become hidden friends.  This reduces the disagnostic spam
+when an overload of one of the operators above fails name resolution.
+
+## No more special access mechanism
+
+Finally, the previous revisions required `friend`ship to
+`iterator_interface_access` when adapting an iterator data member.  This was
+required, because most of the code using the adapted iterator (let's call it
+`it_`) was not in the class that `it_` was a member of, but rather `it_` was
+used in the CRTP base `iterator_interface`.  Accessing a private `it_` then
+required a workaround.  Now that all the provided operations are injected
+directly into the iterator class being defined, all the operations are just
+normal member functions, and have full access to `it_`.
+
+## A wrinkle
+
+There is a slight wrinkle to the new approach, though.  The way you tell
+`iterator_interface` that you want to adapt a particular iterator member is
+that you pass a string literal that matches the name of the member,
+e.g. `iterator_interface("it_")`.
+
+The use of a string instead of a reflection is required because the metaclass
+must be written before the class definition.  At that point, there is no `it_`
+member yet to relfect.
+
+I find this a bit clunky, but only a bit.  I think the other advantages are
+well worth this nit.
+
+# Proposed design
+
+The proposal is to add a "metaclass"-like object that can be used in
+reflection annotations to ease writing iterators, in the same way that
+`std::view_interface` eases the writing of views today.
+
+The design in this paper depends on [@P4380R1]{.title}.
 
 ## Add `proxy_arrow_result`
 
@@ -635,246 +735,654 @@ private:
 };
 ```
 
-## Add `iterator_interface` itself
+## Add `iterator_interface` and `proxy_iterator_interface`
 
 ```cpp
-template<class D1, class D2 = D1>
-  concept @*base-iter-3way*@ =                          // @*exposition only*@
-    requires (D1 d1, D2 d2) { iterator_interface_access::base(d1) <=> iterator_interface_access::base(d2); };
+struct @*iterator-alias*@ {                                   // @*exposition only*@
+  std::optional<std::meta::info> alias;
+  bool defined_by_user = false; // otherwise, deduced (only relevant when !!alias)
 
-template<class D1, class D2 = D1>
-  concept @*iter-sub*@ = requires (D1 d1, D2 d2) {      // @*exposition only*@
-    typename D1::difference_type;
-    {d1 - d2} -> convertible_to<typename D1::difference_type>;
+  constexpr bool operator==(@*iterator-alias*@ const &) const noexcept = default;
+};
+
+struct @*iterator-aliases*@ {                                 // @*exposition only*@
+  @*iterator-alias*@ reference;
+  @*iterator-alias*@ value_type;
+  @*iterator-alias*@ pointer;
+  @*iterator-alias*@ difference_type;
+};
+
+enum struct @*op-params*@ : unsigned int {                    // @*exposition only*@
+  not_found = 0,   // type T does not contain this operator
+  t = 1 << 0,      // unary; takes a T
+  pre = t,         // pre-increment or pre-decrement
+  t_t = 1 << 1,    // binary; takes two Ts
+  n_t = 1 << 2,    // binary; takes a signed integral type and a T
+  t_n = 1 << 3,    // binary; takes a T and a signed integral type
+  post = 1 << 4,   // post-increment or post-decrement
+  other = 1 << 5,  // takes some set of parameters not covered above
+  any = 0xffffffff
+};
+
+enum struct @*member*@ { yes, no };                           // @*exposition only*@
+
+consteval @*op-params*@ @*params-of*@(                            // @*exposition only*@
+  meta::info t, meta::operators op, meta::info f, @*member*@ m) {
+  auto params = parameters_of(f);
+  if (params.empty() && m == @*member*@::yes) {
+    return @*op-params*@::t;
+  } else if (params.size() == 1u) {
+    auto const first_param_type = remove_cvref(type_of(params[0]));
+    bool const first_param_is_t = first_param_type == t;
+    if (first_param_is_t)
+      return m == @*member*@::yes ? @*op-params*@::t_t : @*op-params*@::t;
+    if (type_of(params[0]) == ^^int) {
+      if (op == meta::operators::op_plus_plus || op == meta::operators::op_minus_minus) {
+        return @*op-params*@::post;
+      }
+    }
+    if (is_integral_type(first_param_type) && is_signed_type(first_param_type))
+      return @*op-params*@::t_n;
+  } else if (params.size() == 2u) {
+    auto const first_param_type = remove_cvref(type_of(params[0]));
+    bool const first_param_is_t = first_param_type == t;
+    auto const second_param_type = remove_cvref(type_of(params[1]));
+    bool const second_param_is_t = second_param_type == t;
+    if (first_param_is_t) {
+      if (second_param_is_t)
+        return @*op-params*@::t_t;
+      if ((type_of(params[1]) == ^^int) &&
+          (op == meta::operators::op_plus_plus || op == meta::operators::op_minus_minus)) {
+        return @*op-params*@::post;
+      }
+      if (is_integral_type(second_param_type) && is_signed_type(second_param_type))
+        return @*op-params*@::t_n;
+    } if (second_param_is_t) {
+      if (is_integral_type(first_param_type) && is_signed_type(first_param_type))
+        return @*op-params*@::n_t;
+    }
+  }
+  return @*op-params*@::other;
+}
+
+struct @*detect-decls*@ {                                     // @*exposition only*@
+  consteval @*detect-decls*@(
+    meta::info t, string_view adapted_name, u8string_view u8_adapted_name) :
+    ops_{} {
+    if (!adapted_name.empty() || !u8_adapted_name.empty()) {
+      for (meta::info m:
+             meta::nonstatic_data_members_of(t, meta::access_context::unchecked())) {
+        if (adapted_name == identifier_of(m) || u8_adapted_name == u8identifier_of(m)) {
+          adapted_ = m;
+          break;
+        }
+      }
+      if (adapted_ == meta::info()) {
+        string msg = "could not find data member '";
+        auto const prev_size = msg.size();
+        msg.resize(prev_size + adapted_name.size() + u8_adapted_name.size());
+        auto it = ranges::copy(adapted_name, msg.data() + prev_size).out;
+        ranges::copy(u8_adapted_name, it);
+        msg += "' to adapt";
+        throw invalid_argument(msg);
+      }
+    }
+    vector members = members_of(t, meta::access_context::unchecked());
+    auto const non_aliases =
+        ranges::stable_partition(members, meta::is_type_alias);
+    auto const aliases = ranges::subrange(members.begin(), non_aliases.begin());
+    for (meta::info f : aliases) {
+      auto const id = identifier_of(f);
+      if (id == "iterator_concept") {
+        ic_ = dealias(f);
+      } else if (id == "reference") {
+        aliases_.reference = {dealias(f), true};
+      } else if (id == "value_type") {
+        aliases_.value_type = {dealias(f), true};
+      } else if (id == "pointer") {
+        aliases_.pointer = {dealias(f), true};
+      } else if (id == "difference_type") {
+        aliases_.difference_type = {dealias(f), true};
+      }
+    }
+    auto const record_operator =
+      [this](meta::operators op, @*op-params*@ params = @*op-params*@::other) {
+        ops_[
+          static_cast<int>(op) - static_cast<int>(meta::operators::op_new)
+        ] |= (unsigned int)params;
+      };
+    for (meta::info f : non_aliases) {
+      if (!is_operator_function(f) || is_special_member_function(f))
+        continue;
+      auto const op = operator_of(f);
+      if (op == meta::operators::op_star) {
+        auto params = parameters_of(f);
+        if (!params.empty())
+          continue;
+        record_operator(op, @*params-of*@(t, op, f, @*member*@::yes));
+        if (!aliases_.reference.alias)
+          aliases_.reference = {return_type_of(f), false};
+      } else if (op == meta::operators::op_plus || op == meta::operators::op_minus) {
+        auto params = parameters_of(f);
+        if (params.size() != 1u)
+          continue;
+        record_operator(op, @*params-of*@(t, op, f, @*member*@::yes));
+        if (op == meta::operators::op_minus &&
+            remove_cvref(type_of(params[0])) == t &&
+            !aliases_.difference_type.alias) {
+          aliases_.difference_type = {return_type_of(f), false};
+        }
+      } else {
+        record_operator(op, @*params-of*@(t, op, f, @*member*@::yes));
+      }
+    }
+    for (meta::info f : hidden_friends_of(t)) {
+      if (!is_operator_function(f))
+        continue;
+      auto const op = operator_of(f);
+      if (op == meta::operators::op_star) {
+        auto params = parameters_of(f);
+        if (params.size() != 1u || remove_cvref(type_of(params[0])) != t)
+          continue;
+        record_operator(op, @*params-of*@(t, op, f, @*member*@::no));
+        if (!aliases_.reference.alias)
+          aliases_.reference = {return_type_of(f), false};
+      } else if (op == meta::operators::op_plus || op == meta::operators::op_minus) {
+        auto params = parameters_of(f);
+        if (params.size() != 2u)
+          continue;
+        record_operator(op, @*params-of*@(t, op, f, @*member*@::no));
+        if (op == meta::operators::op_minus &&
+            remove_cvref(type_of(params[0])) == t &&
+            remove_cvref(type_of(params[1])) == t &&
+            !aliases_.difference_type.alias) {
+          aliases_.difference_type = {return_type_of(f), false};
+        }
+      } else if (op == meta::operators::op_plus_plus || op == meta::operators::op_minus_minus) {
+        auto params = parameters_of(f);
+        if (params.empty() || remove_cvref(type_of(params[0])) != t)
+          continue;
+        record_operator(op, @*params-of*@(t, op, f, @*member*@::no));
+      } else {
+        record_operator(op, @*params-of*@(t, op, f, @*member*@::no));
+      }
+    }
+  }
+
+  consteval bool operator()(meta::operators op,
+                            @*op-params*@ params = @*op-params*@::any) const {
+    return ops_[static_cast<int>(op) -
+                static_cast<int>(meta::operators::op_new)] &
+      (unsigned int)params;
+  }
+
+  constexpr @*iterator-alias*@ const& aliases() const { return aliases_; }
+  constexpr meta::info iterator_concept() const { return ic_; }
+  constexpr meta::info adapted() const { return adapted_; }
+
+  consteval void gained_op(meta::operators op,
+                           @*op-params*@ params = @*op-params*@::other) {
+    ops_[static_cast<int>(op) -
+         static_cast<int>(meta::operators::op_new)] |=
+      (unsigned int)params;
+  }
+
+private:
+  static_assert(static_cast<int>(meta::operators::op_new) <
+        static_cast<int>(meta::operators::op_comma));
+  static_assert(static_cast<int>(meta::operators::op_comma) -
+        static_cast<int>(meta::operators::op_new) + 1 == 44);
+
+  array<unsigned char, 44> ops_;
+  @*iterator-alias*@ aliases_;
+  meta::info ic_ = {};
+  meta::info adapted_ = {};
+
+  friend consteval void @*detect-adapted-ops*@(meta::info, @*detect-decls*@&);
+};
+
+template <typename T>
+constexpr bool @*adapted-iter-can-deref*@ =                   // @*exposition only*@
+  requires(T const& x) { *x; };
+template <typename T>
+constexpr bool @*adapted-iter-can-eq*@ =                      // @*exposition only*@
+  requires(T const& x, T const& y) { { x == y } -> std::convertible_to<bool>; };
+template <typename T>
+constexpr bool @*adapted-iter-can-pre-incr*@ =                // @*exposition only*@
+  requires(T& x) { ++x; };
+template <typename T>
+constexpr bool @*adapted-iter-can-pre-decr*@ =                // @*exposition only*@
+  requires(T& x) { --x; };
+template <typename T, typename DifferenceT>
+constexpr bool @*adapted-iter-can-plus-eq*@ =                 // @*exposition only*@
+  requires(T& x, DifferenceT n) { x += n; };
+template<typename T, typename DifferenceT>
+constexpr bool @*adapted-iter-can-subtract*@ =                // @*exposition only*@
+  requires (T const& x, T const& y) {
+    {x - y} -> std::convertible_to<DifferenceT>;
+  };
+template<typename T>
+constexpr bool @*adapted-iter-can-subtract-unknown-result*@ = // @*exposition only*@
+  requires (T const& x, T const& y) {
+    {x - y};
+  };
+template<typename T>
+constexpr bool @*adapted-iter-can-equals*@ =                  // @*exposition only*@
+  requires (T const& x, T const& y) {
+    {x == y} -> std::convertible_to<bool>;
+  };
+template<typename T>
+constexpr bool @*adapted-iter-can-spaceship*@ =               // @*exposition only*@
+  requires (T const& x, T const& y) {
+    {x <=> y};
   };
 
-template<class Pointer, class Reference, class T>
-  requires is_pointer_v<Pointer>
-    decltype(auto) @*make-iterator-pointer*@(T&& value) // @*exposition only*@
-      { return addressof(value); }
+template <typename T>
+using @*adapted-iter-deref-result*@ =                         // @*exposition only*@
+  decltype(*std::declval<T const&>());
+template <typename T>
+using @*adapted-iter-subtract-result*@ =                      // @*exposition only*@
+  decltype(std::declval<T const&>() - std::declval<T const&>());
 
-template<class Pointer, class Reference, class T>
-  auto @*make-iterator-pointer*@(T&& value)             // @*exposition only*@
-    { return Pointer(std::forward<T>(value)); }
+consteval void @*check-for-required-operators*@(              // @*exposition only*@
+  meta::info ic, @*detect-decls*@ const& decls);
 
-template<
-  class IteratorConcept,
-  class ValueType,
-  class Reference = ValueType&,
-  class Pointer = ValueType*,
-  class DifferenceType = ptrdiff_t>
-class iterator_interface
-{
-public:
-  using iterator_concept = IteratorConcept;
-  using iterator_category = @*see below*@;
-  using value_type = remove_const_t<ValueType>;
-  using reference = Reference;
-  using pointer = conditional_t<
-    is_same_v<iterator_concept, output_iterator_tag>>,
-    void,
-    Pointer>;
-  using difference_type = DifferenceType;
+consteval meta::token_sequence @*iterator-interface-impl*@(   // @*exposition only*@
+  meta::info ic, meta::info ref, meta::info vt,
+  meta::info ptr, meta::info dt, meta::info t,
+  meta::info adapted, @*detect-decls*@& has_op) {
+  auto const& aliases = has_op.aliases();
 
-  constexpr decltype(auto) operator*(this auto&& self)
-    requires requires { *iterator_interface_access::base(self); } {
-    return *iterator_interface_access::base(self);
-  }
+  // nested types
+  if (ic == ^^output_iterator_tag)
+    ptr = ^^void;
 
-  constexpr auto operator->(this auto&& self)
-    requires (!same_as<pointer, void>) && is_reference_v<reference> && requires { *self; } {
-      return @*make-iterator-pointer*@<pointer, reference>(*self);
-    }
+  auto tokens = ^^{ public: };
 
-  constexpr decltype(auto) operator[](this auto const& self, difference_type n) requires requires { self + n; } {
-    auto retval = self;
-    retval = retval + n;
-    return *retval;
-  }
+  if (!aliases.reference.alias || !aliases.reference.defined_by_user)
+    tokens += ^^{ using reference = $ref; };
 
-  constexpr decltype(auto) operator++(this auto& self)
-    requires requires { ++iterator_interface_access::base(self); } && (!requires { self += difference_type(1); }) {
-      ++iterator_interface_access::base(self);
-      return self;
-    }
-  constexpr decltype(auto) operator++(this auto& self) requires requires { self += difference_type(1); } {
-    return self += difference_type(1);
-  }
-  constexpr auto operator++(this auto& self, int) requires requires { ++self; } {
-    if constexpr (is_same_v<IteratorConcept, input_iterator_tag>){
-      ++self;
+  if (!aliases.value_type.alias || !aliases.value_type.defined_by_user)
+    tokens += ^^{ using value_type = remove_const_t<$vt>; };
+
+  if (!aliases.pointer.alias || !aliases.pointer.defined_by_user)
+    tokens += ^^{ using pointer = $ptr; };
+
+  if (!aliases.difference_type.alias || !aliases.difference_type.defined_by_user)
+    tokens += ^^{ using difference_type = $dt; };
+
+  if (is_base_of_type(^^forward_iterator_tag, ic)) {
+    meta::info iter_cat;
+    if (!is_reference_type(ref)) {
+      iter_cat = ^^input_iterator_tag;
+    } else if (is_base_of_type(^^random_access_iterator_tag, ic)) {
+      iter_cat = ^^random_access_iterator_tag;
+      } else if (is_base_of_type(^^bidirectional_iterator_tag, ic)) {
+      iter_cat = ^^bidirectional_iterator_tag;
     } else {
-      auto retval = self;
-      ++self;
-      return retval;
+      iter_cat = ^^forward_iterator_tag;
     }
+    tokens += ^^{ using iterator_category = \(iter_cat); };
   }
-  constexpr decltype(auto) operator+=(this auto& self, difference_type n)
-    requires requires { iterator_interface_access::base(self) += n; } {
-      iterator_interface_access::base(self) += n;
-      return self;
-    }
 
-  constexpr decltype(auto) operator--(this auto& self)
-    requires requires { --iterator_interface_access::base(self); } && (!requires { self += difference_type(1); }) {
-      --iterator_interface_access::base(self);
-      return self;
+  // operators
+  bool const is_random_access = is_base_of_type(^^random_access_iterator_tag, ic);
+  bool const is_bidirectional = is_base_of_type(^^bidirectional_iterator_tag, ic);
+
+  // operators from adapted iterator
+  bool const is_adapting = adapted != meta::info();
+  if (is_adapting) {
+    auto adapted_t = type_of(adapted);
+    bool const adapted_deref =
+      extract<bool>(substitute(^^@*adapted-iter-can-deref*@, {adapted_t}));
+    bool const adapted_equals =
+      extract<bool>(substitute(^^@*adapted-iter-can-equals*@, {adapted_t}));
+    bool const adapted_spaceship =
+      extract<bool>(substitute(^^@*adapted-iter-can-spaceship*@, {adapted_t}));
+    bool const adapted_plus_eq =
+      extract<bool>(substitute(^^@*adapted-iter-can-plus-eq*@, {adapted_t, dt}));
+    bool const adapted_pre_incr =
+      extract<bool>(substitute(^^@*adapted-iter-can-pre-incr*@, {adapted_t}));
+    bool const adapted_pre_decr =
+      extract<bool>(substitute(^^@*adapted-iter-can-pre-decr*@, {adapted_t}));
+    bool const adapted_subtract =
+      extract<bool>(substitute(^^@*adapted-iter-can-subtract*@, {adapted_t, dt}));
+
+    if (adapted_deref && !has_op(meta::operators::op_star)) {
+      tokens += ^^{
+        constexpr decltype(auto) operator*(this auto&& self) {
+          return *self.base_reference();
+        }
+      };
+      has_op.gained_op(meta::operators::op_star);
     }
-  constexpr decltype(auto) operator--(this auto& self) requires requires { self += -difference_type(1); } {
-    return self += -difference_type(1);
+    if (adapted_plus_eq && is_random_access &&
+        !has_op(meta::operators::op_plus_equals, @*op-params*@::t_n)) {
+      tokens += ^^{
+        constexpr $t& operator+=(difference_type n) {
+          base_reference() += n;
+          return *this;
+        }
+      };
+      has_op.gained_op(meta::operators::op_plus_equals, @*op-params*@::t_n);
+    }
+    if (adapted_pre_incr && !is_random_access &&
+        !has_op(meta::operators::op_plus_plus, @*op-params*@::pre)) {
+      tokens += ^^{
+        constexpr $t& operator++() {
+          ++base_reference();
+          return *this;
+        }
+      };
+      has_op.gained_op(meta::operators::op_plus_plus, @*op-params*@::pre);
+    }
+    if (adapted_pre_decr && !is_random_access && is_bidirectional &&
+        !has_op(meta::operators::op_minus_minus, @*op-params*@::pre)) {
+      tokens += ^^{
+        constexpr $t& operator--() {
+          --base_reference();
+          return *this;
+        }
+      };
+      has_op.gained_op(meta::operators::op_minus_minus, @*op-params*@::pre);
+    }
+    if (adapted_subtract && is_random_access &&
+        !has_op(meta::operators::op_minus, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr difference_type operator-($t lhs, $t rhs) {
+          return static_cast<$dt>(lhs.base_reference() - rhs.base_reference());
+        }
+      };
+      has_op.gained_op(meta::operators::op_minus, @*op-params*@::t_t);
+    }
+    if (adapted_equals && (ic != ^^output_iterator_tag) &&
+        !has_op(meta::operators::op_equals_equals, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr bool operator==($t const& lhs, $t const& rhs) {
+          return static_cast<bool>(lhs.base_reference() == rhs.base_reference());
+        }
+      };
+      has_op.gained_op(meta::operators::op_equals_equals, @*op-params*@::t_t);
+    }
+    if (adapted_spaceship && is_random_access &&
+        !has_op(meta::operators::op_spaceship, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr auto operator<=>($t const& lhs, $t const& rhs) {
+          return lhs.base_reference() <=> rhs.base_reference();
+        }
+      };
+      has_op.gained_op(meta::operators::op_spaceship, @*op-params*@::t_t);
+    }
   }
-  constexpr auto operator--(this auto& self, int) requires requires { --self; } {
-    auto retval = self;
-    --self;
-    return retval;
+
+  if ((ptr != ^^void) && is_reference_type(ref) &&
+      !has_op(meta::operators::op_arrow)) {
+    tokens += ^^{
+      constexpr auto operator->(this auto&& self) {
+        return boost::stl_interfaces::detail::make_pointer<pointer, reference>(*self);
+      }
+    };
   }
-  constexpr decltype(auto) operator-=(this auto& self, difference_type n) requires requires { self += -n; } {
-    return self += -n;
+
+  if (has_op(meta::operators::op_plus_equals)) {
+    if (!has_op(meta::operators::op_square_brackets, @*op-params*@::t_n)) {
+      tokens += ^^{
+        constexpr reference operator[](difference_type n) const {
+          auto retval = *this;
+          retval += n;
+          return *retval;
+        }
+      };
+    }
+    if (!has_op(meta::operators::op_plus_plus, @*op-params*@::pre)) {
+      tokens += ^^{
+        constexpr $t& operator++() {
+          return *this += difference_type(1);
+        }
+      };
+      has_op.gained_op(meta::operators::op_plus_plus, @*op-params*@::pre);
+    }
+    if (!has_op(meta::operators::op_minus_minus, @*op-params*@::pre)) {
+      tokens += ^^{
+        constexpr $t& operator--() {
+          return *this += -difference_type(1);
+        }
+      };
+    }
+    if (!has_op(meta::operators::op_minus_equals, @*op-params*@::t_n)) {
+      tokens += ^^{
+        constexpr $t& operator-=(difference_type n) {
+          return *this += -n;
+        }
+      };
+      has_op.gained_op(meta::operators::op_minus_minus, @*op-params*@::t_n);
+    }
+    if (!has_op(meta::operators::op_plus, @*op-params*@::t_n)) {
+      tokens += ^^{
+        friend constexpr $t operator+($t it, $t::difference_type n)
+          { return it += n; }
+      };
+    }
+    if (!has_op(meta::operators::op_plus, @*op-params*@::n_t)) {
+      tokens += ^^{
+        friend constexpr $t operator+($t::difference_type n, $t it)
+          { return it += n; }
+      };
+    }
+    if (!has_op(meta::operators::op_minus, @*op-params*@::t_n)) {
+      tokens += ^^{
+        friend constexpr $t operator-($t it, $t::difference_type n)
+          { return it += -n; }
+      };
+    }
+    if (has_op(meta::operators::op_minus) &&
+        !has_op(meta::operators::op_spaceship, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr auto operator<=>($t lhs, $t rhs) {
+          difference_type const diff = lhs - rhs;
+          return diff < difference_type(0) ? strong_ordering::less :
+            difference_type(0) < diff ? strong_ordering::greater :
+            strong_ordering::equal;
+          }
+      };
+    }
+    if (!has_op(meta::operators::op_equals_equals, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr bool operator==($t lhs, $t rhs)
+          { return (lhs - rhs) == 0; }
+      };
+    }
+    if (has_op(meta::operators::op_equals_equals) &&
+        !has_op(meta::operators::op_exclamation_equals, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr bool operator!=($t lhs, $t rhs)
+          { return !(lhs == rhs); }
+      };
+    }
+    if (has_op(meta::operators::op_minus) &&
+        !has_op(meta::operators::op_less, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr bool operator<($t lhs, $t rhs)
+          { return (lhs - rhs) < difference_type(0); }
+      };
+    }
+    if (has_op(meta::operators::op_minus) &&
+        !has_op(meta::operators::op_less_equals, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr bool operator<=($t lhs, $t rhs)
+          { return (lhs - rhs) <= difference_type(0); }
+      };
+    }
+    if (has_op(meta::operators::op_minus) &&
+        !has_op(meta::operators::op_greater, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr bool operator>($t lhs, $t rhs)
+          { return (lhs - rhs) > difference_type(0); }
+      };
+    }
+    if (has_op(meta::operators::op_minus) &&
+        !has_op(meta::operators::op_greater_equals, @*op-params*@::t_t)) {
+      tokens += ^^{
+        friend constexpr bool operator>=($t lhs, $t rhs)
+          { return (lhs - rhs) >= difference_type(0); }
+      };
+    }
   }
+
+  @*check-for-required-operators*@(ic, has_op);
+
+  if (!has_op(meta::operators::op_plus_plus, @*op-params*@::post)) {
+    if (ic == ^^input_iterator_tag) {
+      tokens += ^^{
+        constexpr void operator++(int) { ++*this; }
+      };
+    } else {
+      tokens += ^^{
+        constexpr $t operator++(int) {
+          auto retval = *this;
+          ++*this;
+          return retval;
+        }
+      };
+    }
+  };
+
+  if (is_bidirectional &&
+      !has_op(meta::operators::op_minus_minus, @*op-params*@::post)) {
+    tokens += ^^{
+      constexpr $t operator--(int) {
+        auto retval = *this;
+        --*this;
+        return retval;
+      }
+    };
+  }
+
+  return tokens;
+}
+
+consteval void @*detect-adapted-ops*@(                        // @*exposition only*@
+  meta::info adapted, @*detect-decls*@& decls) {
+  auto& aliases = decls.aliases_;
+  auto adapted_t = type_of(adapted);
+  if (!aliases.reference.alias) {
+    bool const adapted_deref =
+      extract<bool>(substitute(^^@*adapted-iter-can-deref*@, {adapted_t}));
+    if (adapted_deref) {
+      aliases.reference = {
+        dealias(substitute(^^@*adapted-iter-deref-result*@, {adapted_t})),
+        false
+      };
+    }
+  }
+  if (!aliases.difference_type.alias) {
+    bool const adapted_subtract = extract<bool>(
+      substitute(^^@*adapted-iter-can-subtract-unknown-result*@, {adapted_t}));
+    if (adapted_subtract) {
+      aliases.difference_type = {
+        dealias(substitute(^^@*adapted-iter-subtract-result*@, {adapted_t})),
+        false
+      };
+    }
+  }
+}
+
+consteval bool @*valid-iter-concept*@(meta::info ic);  // @*exposition only*@
+
+template<bool Proxy>
+struct @*iterator-interface-t*@ {                             // @*exposition only*@
+  consteval @*iterator-interface-t*@() = default;
+  consteval @*iterator-interface-t*@(string_view adapted_name) :
+    adapted_name_(adapted_name)
+    {}
+  consteval @*iterator-interface-t*@(u8string_view adapted_name) :
+    u8_adapted_name_(adapted_name)
+    {}
+
+  consteval meta::token_sequence inject_members(meta::info t) const {
+    @*detect-decls*@ decls(t, adapted_name_, u8_adapted_name_);
+    auto const ic = decls.iterator_concept();
+    auto const adapted = decls.adapted();
+    if (!@*valid-iter-concept*@(ic)) {
+      throw invalid_argument("Invalid or missing iterator_concept; must be "
+                             "one of std::*_iterator_tag.");
+    }
+    if (adapted != meta::info())
+      @*detect-adapted-ops*@(adapted, decls);
+
+    auto const& aliases = decls.aliases();
+    meta::info reference = *aliases.reference.alias;
+    meta::info value_type =
+      aliases.value_type.alias ? *aliases.value_type.alias : remove_reference(reference);
+    meta::info pointer = aliases.pointer.alias ?
+      *aliases.pointer.alias :
+      (Proxy ? substitute(^^proxy_arrow_result, {reference}) : add_pointer(value_type));
+    meta::info difference_type =
+      aliases.difference_type.alias ? *aliases.difference_type.alias : ^^ptrdiff_t;
+    return @*iterator-interface-impl*@(
+      ic, reference, value_type, pointer, difference_type, t, adapted, decls);
+  }
+
+private:
+  string_view adapted_name_ = {};
+  u8string_view u8_adapted_name_ = {};
+};
+
+struct iterator_interface : @*iterator-interface-t*@<false>
+{
+  consteval iterator_interface() = default;
+  consteval iterator_interface(string_view adapted_name) :
+    @*iterator-interface-t*@<false>(adapted_name)
+    {}
+  consteval iterator_interface(u8string_view adapted_name) :
+    @*iterator-interface-t*@<false>(adapted_name)
+    {}
+};
+
+struct proxy_iterator_interface : @*iterator-interface-t*@<true>
+{
+  consteval proxy_iterator_interface() = default;
+  consteval proxy_iterator_interface(string_view adapted_name) :
+    @*iterator-interface-t*@<true>(adapted_name)
+    {}
+  consteval proxy_iterator_interface(u8string_view adapted_name) :
+    @*iterator-interface-t*@<true>(adapted_name)
+    {}
 };
 ```
 
-The nested type `iterator_category` is defined if and only if
-`IteratorConcept` is derived from `forward_iterator_tag`.  In that case,
-`iterator_category` is defined as follows:
+`inject_members` is recognized by the implementation, and is called when the
+class associated with this metaclass is about to be closed.  `inject_members`
+is part of the design in [@P4380R1]{.title}, and is intended as the callback
+for injecting tokens into a class just before it is fully defined.  This is
+where all the work of `iterator_interface` gets done.
 
-- If `is_reference_v<ReferenceType>` is `false`, `iterator_category` denotes
-  `input_iterator_tag`.
+`iterator_interface` and `proxy_iterator_interface` are each default
+constructible.  This is the typical use case.  They are each constructible
+from either a `string_view` or a `u8string_view`.  This is provided as a means
+of naming the iterator data member of the associated class that is being
+adapted, when the user wants to adapt an existing iterator, instead of writing
+all the operations themself.
 
-- Otherwise, if `derived_from<IteratorConcept, random_access_iterator_tag>` is
-  `true`, `iterator_category` denotes `random_access_iterator_tag`.
+The vanilla and `u8` versions are provided because the reflection API has both
+`identifier_of` and `u8identifier_of`.  For most user, most of the time,
+`string_view` will suffice.  If they need to use `u8string_view`, howver, that
+is also supported.
 
-- Otherwise, if `derived_from<IteratorConcept, bidirectional_iterator_tag>` is
-  `true`, `iterator_category` denotes `bidirectional_iterator_tag`.
+Let's look at the semantics of the entities in the listing above.
 
-- Otherwise, `iterator_category` denotes `forward_iterator_tag`.
+### `@*check-for-required-operators*@`
 
-Note that this follows the semantics of `zip_transform_view::iterator`; see
-https://eel.is/c++draft/range.zip.transform.iterator#1 .
+`@*check-for-required-operators*@` checks that the required operations are
+defined, based on the given iterator concept.  If one is found missing, the
+implementation should indicate this to the user in some implementation-defined
+way, and the implementation should render the call to
+`@*check-for-required-operators*@` non-constant.
 
+### `@*valid-iter-concept*@`
 
-## Add free operators
-
-Additionally, we want several free operators, shown here.  In addition to the
-constraints shown, they require that `D`, `D1`, and `D2` are derived from
-specializations of `iterator_interface`.
-
-```c++
-template<class D>
-  constexpr auto operator+(D it, typename D::difference_type n) requires requires { it += n; } {
-    return it += n;
-  }
-template<class D>
-  constexpr auto operator+(typename D::difference_type n, D it) requires requires { it += n; } {
-    return it += n;
-  }
-
-template<class D1, class D2>
-  constexpr auto operator-(D1 lhs, D2 rhs)
-    requires requires { iterator_interface_access::base(lhs) - iterator_interface_access::base(rhs); } {
-      return iterator_interface_access::base(lhs) - iterator_interface_access::base(rhs);
-    }
-template<class D>
-  constexpr auto operator-(D it, typename D::difference_type n) requires requires { it += -n; } {
-    return it += -n;
-  }
-
-template<class D1, class D2>
-  constexpr auto operator<=>(D1 lhs, D2 rhs) requires @*base-iter-3way*@<D1, D2> || @*iter-sub*@<D1, D2> {
-    if constexpr (@*base-iter-3way*@<D1, D2>) {
-      return iterator_interface_access::base(lhs) <=> iterator_interface_access::base(rhs);
-    } else {
-      using diff_type = typename D1::difference_type;
-      const diff_type diff = rhs - lhs;
-      return diff < diff_type(0) ? strong_ordering::less :
-        diff_type(0) < diff ? strong_ordering::greater :
-        strong_ordering::equal;
-    }
-  }
-template<class D1, class D2>
-  constexpr bool operator<(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2> {
-    return (lhs - rhs) < typename D1::difference_type(0);
-  }
-template<class D1, class D2>
-  constexpr bool operator<=(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2> {
-    return (lhs - rhs) <= typename D1::difference_type(0);
-  }
-template<class D1, class D2>
-  constexpr bool operator>(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2> {
-    return (lhs - rhs) > typename D1::difference_type(0);
-  }
-template<class D1, class D2>
-  constexpr bool operator>=(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2> {
-    return (lhs - rhs) >= typename D1::difference_type(0);
-  }
-```
-
-
-## Add `operator==` overload
-
-Additionally, we want free a `operator==` (and compiler-provided
-`operator!=`), shown here.  In addition to the constraints shown, they require
-that `D1` and `D2` are derived from specializations of `iterator_interface`.
-This is so the overload can pick up comparisons of iterators of different, but
-interoperable types (like `std::vector<int>::const_iterator` and
-`std::vector<int>::iterator`).  The full constraint is that one iterator is
-convertible to the other (in either direction), and either: 1) their adapted
-bases are comparable; or 2) a `D2` is subtractable from a `D1`.
-
-I know those constraints look oddly specific; here's why they are the way they
-are:
-
-Every category of iterator besides output need to define `operator==`.  For
-this reason, each user-defined iterator derived from a specialization of
-`iterator_interface` will define its own `operator==`, unless it is an output
-iterator, *or* unless it is a random access (or contiguous) iterator.  The
-exception for random access/contiguous is because `operator-`, which the user
-must define for a random access/contiguous iterator, can be used to implement
-`operator==` -- for two iterators i1 and i2, just check if `i1 - i2 == 0`.
-This explains part of the constraints; this free overload is the
-implementation for `operator==` for random access/contiguous iterators.
-
-For the base-equality-comparable part, similar logic applies: we don't want
-the user to have to define `operator==` when the underlying adapted iterator
-undoubtedly already has it (unless it's an output iterator, of course).
-
-```cpp
-template<class D1, class D2>
-  concept @*base-iter-comparable*@ =              // @*exposition only*@
-    requires (D1 d1, D2 d2) {
-      iterator_interface_access::base(d1) == iterator_interface_access::base(d2);
-    };
-
-template<class D1, class D2>
-  constexpr bool operator==(D1 lhs, D2 rhs)
-    requires (is_convertible_v<D2, D1> || is_convertible_v<D1, D2>) &&
-             (@*base-iter-comparable*@<D1, D2> || @*iter-sub*@<D1>) {
-      if constexpr (@*base-iter-comparable*@<D1, D2>) {
-        return (iterator_interface_access::base(lhs) ==
-                iterator_interface_access::base(rhs));
-      } else if constexpr (@*iter-sub*@<D1>) {
-        return (lhs - rhs) == typename D1::difference_type(0);
-      }
-    }
-```
-
-## Add `proxy_iterator_interface`
-
-Finally, there's an alias that makes it easier to define proxy iterators:
-
-```cpp
-template<
-    class IteratorConcept,
-    class ValueType,
-    class Reference = ValueType,
-    class DifferenceType = ptrdiff_t>
-using proxy_iterator_interface = iterator_interface<
-    IteratorConcept,
-    ValueType,
-    Reference,
-    proxy_arrow_result<Reference>,
-    DifferenceType>;
-```
+`@*valid-iter-concept*@` returns `true` if the given reflection is the
+reflection of one of the iterator tags, and `false` otherwise.
 
 ## Add a feature test macro
 
@@ -902,16 +1410,6 @@ providing a few operations and defining `iterator_category` in their derived
 type.
 
 ## Design notes
-
-Since we're using a base template, any operation that is provided by default
-that you do not want, say because it has the wrong semantics, or because you
-know of a more efficient way to do it, you can simply provided that operation
-in your type, and the operation you would have inherited from the
-`iterator_interface` gets hidden.
-
-To get interoperability between user-created `const_iterator` and `iterator`
-types, the user must make `iterator`s convertible to `const_iterator`s.  You
-can't automate everything.
 
 Here is a handy table listing all the user-provided operations necessary to
 implement all the various iterator concepts.  This is every user-defined
@@ -970,90 +1468,6 @@ same meaning here as they do in the previous table.
 |                                                 | `i += n`                  |
 +-------------------------------------------------+---------------------------+
 
-### Nested typedefs in the dependent-base case
-
-During the 2023-01-17 Library Evolution telecon, a question was raised about
-whether the nested typedefs provided by `iterator_interface`
-(`iterator_category`, etc.) would be defined in the derived iterator type, if
-the `iterator_interface` base class depended on a template parameter.  It
-turns out they do, as far as I can tell.  I already had at least one such
-dependent-base-class type in my unit tests for Boost.STLInterfaces, and I
-added another.  Here is the code:
-
-```c++
-template<typename ValueType>
-struct basic_random_access_iter_dependent
-    : boost::stl_interfaces::iterator_interface<
-          std::random_access_iterator_tag,
-          ValueType>
-{
-    basic_random_access_iter_dependent() {}
-    basic_random_access_iter_dependent(ValueType * it) : it_(it) {}
-
-    ValueType & operator*() const { return *it_; }
-    basic_random_access_iter_dependent & operator+=(std::ptrdiff_t i)
-    {
-        it_ += i;
-        return *this;
-    }
-    friend std::ptrdiff_t operator-(
-        basic_random_access_iter_dependent lhs,
-        basic_random_access_iter_dependent rhs) noexcept
-    {
-        return lhs.it_ - rhs.it_;
-    }
-
-private:
-    ValueType * it_;
-};
-
-using basic_random_access_iter_dependent_category =
-    basic_random_access_iter_dependent<int>::iterator_category;
-
-BOOST_STL_INTERFACES_STATIC_ASSERT_CONCEPT(
-    basic_random_access_iter_dependent<int>, std::random_access_iterator)
-BOOST_STL_INTERFACES_STATIC_ASSERT_ITERATOR_TRAITS(
-    basic_random_access_iter_dependent<int>,
-    std::random_access_iterator_tag,
-    std::random_access_iterator_tag,
-    int,
-    int &,
-    int *,
-    std::ptrdiff_t)
-```
-
-This code is well-formed when built with GCC 12 in C++20 mode.  The `using
-basic_random_access_iter_dependent_category` line indicates explicitly that
-the `iterator_category` is visible.  The following macro lines do so
-implicitly -- those are peace-of-mind macros that check that your iterator
-meets the requirements expected by the STL.
-
-However, the names of typedefs like `iterator_category` is unavailable
-*inside* the definition of an iterator like
-`basic_random_access_iter_dependent`.  So, If I had used `iterator_category`
-directly when writing it, like this:
-
-```c++
-template<typename ValueType>
-struct basic_random_access_iter_dependent
-    : boost::stl_interfaces::iterator_interface<
-          std::random_access_iterator_tag,
-          ValueType>
-{
-    static_assert(iterator_category == std::random_access_iterator_tag);
-
-    basic_random_access_iter_dependent() {}
-    // etc.
-};
-```
-
-... the `static_assert` would have been ill-formed.
-
-This is less-than-ideal ergonomically, but it cannot be helped by changing the
-definition of `iterator_interface`.  You can work around this shortcoming by
-repeating the typedefs in your derived iterator type's definition, or by
-avoiding the use of those typedefs directly.
-
 ### The name `iterator_interface`
 
 Also during the 2023-01-17 Library Evolution telecon, someone suggested the
@@ -1090,74 +1504,15 @@ Add to `[iterator.synopsis]`, just before `[stream.iterators]`:
 > ```c++
 >  @*// [iterator.interface], iterator interface*@
 >  @*// [iterator.interface.helpers], iterator interface helpers*@
->  struct iterator_interface_access;                                                            // @*freestanding*@
 >  template<typename T>
 >    requires is_object_v<T>
 >  class proxy_arrow_result;                                                                    // @*freestanding*@
 >
->  @*// [iterator.interface.tmpl], class template* `iterator_interface`@
->  template<
->    class IteratorConcept,
->    class ValueType,
->    class Reference = ValueType&,
->    class Pointer = ValueType*,
->    class DifferenceType = ptrdiff_t>
+>  @*// [iterator.interface], class* `iterator_interface`@
 >  class iterator_interface;                                                                    // @*freestanding*@
 >
->  template<class D1, class D2 = D1>
->    concept @*base-iter-3way*@ =                          // @*exposition only*@
->      requires (D1 d1, D2 d2) { iterator_interface_access::base(d1) <=> iterator_interface_access::base(d2); };
->
->  template<class D1, class D2 = D1>
->    concept @*iter-sub*@ = requires (D1 d1, D2 d2) {      // @*exposition only*@
->      typename D1::difference_type;
->      {d1 - d2} -> convertible_to<typename D1::difference_type>;
->    };
->
->  template<class D>
->    constexpr auto operator+(D it, typename D::difference_type n) requires requires { it += n; }; // @*freestanding*@
->  template<class D>
->    constexpr auto operator+(typename D::difference_type n, D it) requires requires { it += n; }; // @*freestanding*@
->  template<class D1, class D2>
->    constexpr auto operator-(D1 lhs, D2 rhs)                                                      // @*freestanding*@
->      requires requires { iterator_interface_access::base(lhs) - iterator_interface_access::base(rhs); };
->  template<class D>
->    constexpr auto operator-(D it, typename D::difference_type n)                                 // @*freestanding*@
->      requires requires { it += -n; };
->  template<class D1, class D2>
->    constexpr auto operator<=>(D1 lhs, D2 rhs)                                                    // @*freestanding*@
->      requires @*base-iter-3way*@<D1, D2> || @*iter-sub*@<D1, D2>;
->  template<class D1, class D2>
->    constexpr bool operator<(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2>;                           // @*freestanding*@
->  template<class D1, class D2>
->    constexpr bool operator<=(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2>;                          // @*freestanding*@
->  template<class D1, class D2>
->    constexpr bool operator>(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2>;                           // @*freestanding*@
->  template<class D1, class D2>
->    constexpr bool operator>=(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2>;                          // @*freestanding*@
->
->  template<class D1, class D2>
->    concept @*base-iter-comparable*@ =              // @*exposition only*@
->      requires (D1 d1, D2 d2) {
->        iterator_interface_access::base(d1) == iterator_interface_access::base(d2);
->      };
->
->  template<class D1, class D2>
->    constexpr bool operator==(D1 lhs, D2 rhs)                                                  // @*freestanding*@
->      requires (is_convertible_v<D2, D1> || is_convertible_v<D1, D2>) &&
->               (@*base-iter-comparable*@<D1, D2> || @*iter-sub*@<D1>);
->
->  template<
->      class IteratorConcept,
->      class ValueType,
->      class Reference = ValueType,
->      class DifferenceType = ptrdiff_t>
->  using proxy_iterator_interface = iterator_interface<                                         // @*freestanding*@
->      IteratorConcept,
->      ValueType,
->      Reference,
->      proxy_arrow_result<Reference>,
->      DifferenceType>;
+>  @*// [iterator.interface.proxy], class* `proxy_iterator_interface`@
+>  class proxy_iterator_interface;                                                              // @*freestanding*@
 > ```
 
 :::
@@ -1170,33 +1525,20 @@ X.X.X Iterator interface [iterator.interface]
 
 X.X.X.1 General [iterator.interface.general]
 
-[1]{.pnum} The class template `iterator_interface` is a helper for defining iterator types.
+[1]{.pnum} The classes `iterator_interface` and `proxy_iterator_interface` are
+helpers for defining iterator types.
 
 X.X.X.2 Helpers [iterator.interface.helpers]
 
-[1]{.pnum} A type `D` derived from `iterator_interface` may declare
-`iterator_interface_access` a `friend`.  This will allow `iterator_interface`
-to invoke `D::base_reference` even if it is private.
-
-[2]{.pnum} `proxy_arrow_result` is used as the `Pointer` template parameter to
-`iterator_interface` in the `proxy_iterator_interface` alias.
+[1]{.pnum} `proxy_arrow_result` is used as the `pointer` alias in classes
+created with `proxy_iterator_interface`.
 
 ```c++
 namespace std {
-  struct iterator_interface_access {
-    template<typename D>
-      static constexpr auto base(D& d) noexcept -> decltype(d.base_reference())
-        { return d.base_reference(); }
-
-    template<typename D>
-      static constexpr auto base(const D& d) noexcept -> decltype(d.base_reference())
-        { return d.base_reference(); }
-  };
-
   template<typename T>
     requires is_object_v<T>
   class proxy_arrow_result {
-    T value_;                                         // @*exposition only*@
+    T value_;                                               // @*exposition only*@
 
   public:
     constexpr proxy_arrow_result(const T& value) noexcept(noexcept(T(value))) :
@@ -1211,173 +1553,653 @@ namespace std {
   };
 ```
 
-X.X.X.3 Class template `iterator_interface` [iterator.interface.tmpl]
+X.X.X.3 Class `iterator_interface` [iterator.interface.class]
 
 ```c++
 namespace std {
-  template<class Pointer, class Reference, class T>
-    requires is_pointer_v<Pointer>
-      decltype(auto) @*make-iterator-pointer*@(T&& value) // @*exposition only*@
-        { return addressof(value); }
+  struct @*iterator-alias*@ {                                   // @*exposition only*@
+    std::optional<std::meta::info> alias;
+    bool defined_by_user = false; // otherwise, deduced (only relevant when !!alias)
 
-  template<class Pointer, class Reference, class T>
-    auto @*make-iterator-pointer*@(T&& value)             // @*exposition only*@
-      { return Pointer(std::forward<T>(value)); }
-
-  template<
-    class IteratorConcept,
-    class ValueType,
-    class Reference = ValueType&,
-    class Pointer = ValueType*,
-    class DifferenceType = ptrdiff_t>
-  class iterator_interface {
-  public:
-    using iterator_concept = IteratorConcept;
-    using iterator_category = @*see below*@;
-    using value_type = remove_const_t<ValueType>;
-    using reference = Reference;
-    using pointer = conditional_t<is_same_v<iterator_concept, output_iterator_tag>>, void, Pointer>;
-    using difference_type = DifferenceType;
-
-    constexpr decltype(auto) operator*(this auto&& self)
-      requires requires { *iterator_interface_access::base(self); } {
-      return *iterator_interface_access::base(self);
-    }
-
-    constexpr auto operator->(this auto&& self)
-      requires (!same_as<pointer, void>) && is_reference_v<reference> && requires { *self; } {
-        return @*make-iterator-pointer*@<pointer, reference>(*self);
-      }
-
-    constexpr decltype(auto) operator[](this auto const& self, difference_type n) requires requires { self + n; } {
-      auto retval = self;
-      retval = retval + n;
-      return *retval;
-    }
-
-    constexpr decltype(auto) operator++(this auto& self)
-      requires requires { ++iterator_interface_access::base(self); } && (!requires { self += difference_type(1); }) {
-        ++iterator_interface_access::base(self);
-        return self;
-      }
-    constexpr decltype(auto) operator++(this auto& self) requires requires { self += difference_type(1); } {
-      return self += difference_type(1);
-    }
-    constexpr auto operator++(this auto& self, int) requires requires { ++self; } {
-      if constexpr (is_same_v<IteratorConcept, input_iterator_tag>){
-        ++self;
-      } else {
-        auto retval = self;
-        ++self;
-        return retval;
-      }
-    }
-    constexpr decltype(auto) operator+=(this auto& self, difference_type n)
-      requires requires { iterator_interface_access::base(self) += n; } {
-        iterator_interface_access::base(self) += n;
-        return self;
-      }
-
-    constexpr decltype(auto) operator--(this auto& self)
-      requires requires { --iterator_interface_access::base(self); } && (!requires { self += difference_type(1); }) {
-        --iterator_interface_access::base(self);
-        return self;
-      }
-    constexpr decltype(auto) operator--(this auto& self) requires requires { self += -difference_type(1); } {
-      return self += -difference_type(1);
-    }
-    constexpr auto operator--(this auto& self, int) requires requires { --self; } {
-      auto retval = self;
-      --self;
-      return retval;
-    }
-    constexpr decltype(auto) operator-=(this auto& self, difference_type n) requires requires { self += -n; } {
-      return self += -n;
-    }
+    constexpr bool operator==(@*iterator-alias*@ const &) const noexcept = default;
   };
 
-  template<class D>
-    constexpr auto operator+(D it, typename D::difference_type n) requires requires { it += n; } {
-      return it += n;
-    }
-  template<class D>
-    constexpr auto operator+(typename D::difference_type n, D it) requires requires { it += n; } {
-      return it += n;
-    }
+  struct @*iterator-aliases*@ {                                 // @*exposition only*@
+    @*iterator-alias*@ reference;
+    @*iterator-alias*@ value_type;
+    @*iterator-alias*@ pointer;
+    @*iterator-alias*@ difference_type;
+  };
 
-  template<class D1, class D2>
-    constexpr auto operator-(D1 lhs, D2 rhs)
-      requires requires { iterator_interface_access::base(lhs) - iterator_interface_access::base(rhs); } {
-        return iterator_interface_access::base(lhs) - iterator_interface_access::base(rhs);
-      }
-  template<class D>
-    constexpr auto operator-(D it, typename D::difference_type n) requires requires { it += -n; } {
-      return it += -n;
-    }
+  enum struct @*op-params*@ : unsigned int {                    // @*exposition only*@
+    not_found = 0,   // type T does not contain this operator
+    t = 1 << 0,      // unary; takes a T
+    pre = t,         // pre-increment or pre-decrement
+    t_t = 1 << 1,    // binary; takes two Ts
+    n_t = 1 << 2,    // binary; takes a signed integral type and a T
+    t_n = 1 << 3,    // binary; takes a T and a signed integral type
+    post = 1 << 4,   // post-increment or post-decrement
+    other = 1 << 5,  // takes some set of parameters not covered above
+    any = 0xffffffff
+  };
 
-  template<class D1, class D2>
-    constexpr auto operator<=>(D1 lhs, D2 rhs) requires @*base-iter-3way*@<D1, D2> || @*iter-sub*@<D1, D2> {
-      if constexpr (@*base-iter-3way*@<D1, D2>) {
-        return iterator_interface_access::base(lhs) <=> iterator_interface_access::base(rhs);
-      } else {
-        using diff_type = typename D1::difference_type;
-        const diff_type diff = rhs - lhs;
-        return diff < diff_type(0) ? strong_ordering::less :
-          diff_type(0) < diff ? strong_ordering::greater :
-          strong_ordering::equal;
-      }
-    }
-  template<class D1, class D2>
-    constexpr bool operator<(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2> {
-      return (lhs - rhs) < typename D1::difference_type(0);
-    }
-  template<class D1, class D2>
-    constexpr bool operator<=(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2> {
-      return (lhs - rhs) <= typename D1::difference_type(0);
-    }
-  template<class D1, class D2>
-    constexpr bool operator>(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2> {
-      return (lhs - rhs) > typename D1::difference_type(0);
-    }
-  template<class D1, class D2>
-    constexpr bool operator>=(D1 lhs, D2 rhs) requires @*iter-sub*@<D1, D2> {
-      return (lhs - rhs) >= typename D1::difference_type(0);
-    }
+  enum struct @*member*@ { yes, no };                           // @*exposition only*@
 
-  template<class D1, class D2>
-    constexpr bool operator==(D1 lhs, D2 rhs)
-      requires (is_convertible_v<D2, D1> || is_convertible_v<D1, D2>) &&
-               (@*base-iter-comparable*@<D1, D2> || @*iter-sub*@<D1>) {
-        if constexpr (@*base-iter-comparable*@<D1, D2>) {
-          return iterator_interface_access::base(lhs) == iterator_interface_access::base(rhs);
-        } else if constexpr (@*iter-sub*@<D1>) {
-          return (lhs - rhs) == typename D1::difference_type(0);
+  consteval @*op-params*@ @*params-of*@(                            // @*exposition only*@
+    meta::info t, meta::operators op, meta::info f, @*member*@ m) {
+    auto params = parameters_of(f);
+    if (params.empty() && m == @*member*@::yes) {
+      return @*op-params*@::t;
+    } else if (params.size() == 1u) {
+      auto const first_param_type = remove_cvref(type_of(params[0]));
+      bool const first_param_is_t = first_param_type == t;
+      if (first_param_is_t)
+        return m == @*member*@::yes ? @*op-params*@::t_t : @*op-params*@::t;
+      if (type_of(params[0]) == ^^int) {
+        if (op == meta::operators::op_plus_plus || op == meta::operators::op_minus_minus) {
+          return @*op-params*@::post;
         }
       }
+      if (is_integral_type(first_param_type) && is_signed_type(first_param_type))
+        return @*op-params*@::t_n;
+    } else if (params.size() == 2u) {
+      auto const first_param_type = remove_cvref(type_of(params[0]));
+      bool const first_param_is_t = first_param_type == t;
+      auto const second_param_type = remove_cvref(type_of(params[1]));
+      bool const second_param_is_t = second_param_type == t;
+      if (first_param_is_t) {
+        if (second_param_is_t)
+          return @*op-params*@::t_t;
+        if ((type_of(params[1]) == ^^int) &&
+            (op == meta::operators::op_plus_plus || op == meta::operators::op_minus_minus)) {
+          return @*op-params*@::post;
+        }
+        if (is_integral_type(second_param_type) && is_signed_type(second_param_type))
+          return @*op-params*@::t_n;
+      } if (second_param_is_t) {
+        if (is_integral_type(first_param_type) && is_signed_type(first_param_type))
+          return @*op-params*@::n_t;
+      }
+    }
+    return @*op-params*@::other;
+  }
+
+  struct @*detect-decls*@ {                                     // @*exposition only*@
+    consteval @*detect-decls*@(
+      meta::info t, string_view adapted_name, u8string_view u8_adapted_name) :
+      ops_{} {
+      if (!adapted_name.empty() || !u8_adapted_name.empty()) {
+        for (meta::info m:
+               meta::nonstatic_data_members_of(t, meta::access_context::unchecked())) {
+          if (adapted_name == identifier_of(m) || u8_adapted_name == u8identifier_of(m)) {
+            adapted_ = m;
+            break;
+          }
+        }
+        if (adapted_ == meta::info()) {
+          string msg = "could not find data member '";
+          auto const prev_size = msg.size();
+          msg.resize(prev_size + adapted_name.size() + u8_adapted_name.size());
+          auto it = ranges::copy(adapted_name, msg.data() + prev_size).out;
+          ranges::copy(u8_adapted_name, it);
+          msg += "' to adapt";
+          throw invalid_argument(msg);
+        }
+      }
+      vector members = members_of(t, meta::access_context::unchecked());
+      auto const non_aliases =
+          ranges::stable_partition(members, meta::is_type_alias);
+      auto const aliases = ranges::subrange(members.begin(), non_aliases.begin());
+      for (meta::info f : aliases) {
+        auto const id = identifier_of(f);
+        if (id == "iterator_concept") {
+          ic_ = dealias(f);
+        } else if (id == "reference") {
+          aliases_.reference = {dealias(f), true};
+        } else if (id == "value_type") {
+          aliases_.value_type = {dealias(f), true};
+        } else if (id == "pointer") {
+          aliases_.pointer = {dealias(f), true};
+        } else if (id == "difference_type") {
+          aliases_.difference_type = {dealias(f), true};
+        }
+      }
+      auto const record_operator =
+        [this](meta::operators op, @*op-params*@ params = @*op-params*@::other) {
+          ops_[
+            static_cast<int>(op) - static_cast<int>(meta::operators::op_new)
+          ] |= (unsigned int)params;
+        };
+      for (meta::info f : non_aliases) {
+        if (!is_operator_function(f) || is_special_member_function(f))
+          continue;
+        auto const op = operator_of(f);
+        if (op == meta::operators::op_star) {
+          auto params = parameters_of(f);
+          if (!params.empty())
+            continue;
+          record_operator(op, @*params-of*@(t, op, f, @*member*@::yes));
+          if (!aliases_.reference.alias)
+            aliases_.reference = {return_type_of(f), false};
+        } else if (op == meta::operators::op_plus || op == meta::operators::op_minus) {
+          auto params = parameters_of(f);
+          if (params.size() != 1u)
+            continue;
+          record_operator(op, @*params-of*@(t, op, f, @*member*@::yes));
+          if (op == meta::operators::op_minus &&
+              remove_cvref(type_of(params[0])) == t &&
+              !aliases_.difference_type.alias) {
+            aliases_.difference_type = {return_type_of(f), false};
+          }
+        } else {
+          record_operator(op, @*params-of*@(t, op, f, @*member*@::yes));
+        }
+      }
+      for (meta::info f : hidden_friends_of(t)) {
+        if (!is_operator_function(f))
+          continue;
+        auto const op = operator_of(f);
+        if (op == meta::operators::op_star) {
+          auto params = parameters_of(f);
+          if (params.size() != 1u || remove_cvref(type_of(params[0])) != t)
+            continue;
+          record_operator(op, @*params-of*@(t, op, f, @*member*@::no));
+          if (!aliases_.reference.alias)
+            aliases_.reference = {return_type_of(f), false};
+        } else if (op == meta::operators::op_plus || op == meta::operators::op_minus) {
+          auto params = parameters_of(f);
+          if (params.size() != 2u)
+            continue;
+          record_operator(op, @*params-of*@(t, op, f, @*member*@::no));
+          if (op == meta::operators::op_minus &&
+              remove_cvref(type_of(params[0])) == t &&
+              remove_cvref(type_of(params[1])) == t &&
+              !aliases_.difference_type.alias) {
+            aliases_.difference_type = {return_type_of(f), false};
+          }
+        } else if (op == meta::operators::op_plus_plus || op == meta::operators::op_minus_minus) {
+          auto params = parameters_of(f);
+          if (params.empty() || remove_cvref(type_of(params[0])) != t)
+            continue;
+          record_operator(op, @*params-of*@(t, op, f, @*member*@::no));
+        } else {
+          record_operator(op, @*params-of*@(t, op, f, @*member*@::no));
+        }
+      }
+    }
+
+    consteval bool operator()(meta::operators op,
+                              @*op-params*@ params = @*op-params*@::any) const {
+      return ops_[static_cast<int>(op) -
+                  static_cast<int>(meta::operators::op_new)] &
+        (unsigned int)params;
+    }
+
+    constexpr @*iterator-alias*@ const& aliases() const { return aliases_; }
+    constexpr meta::info iterator_concept() const { return ic_; }
+    constexpr meta::info adapted() const { return adapted_; }
+
+    consteval void gained_op(meta::operators op,
+                             @*op-params*@ params = @*op-params*@::other) {
+      ops_[static_cast<int>(op) -
+           static_cast<int>(meta::operators::op_new)] |=
+        (unsigned int)params;
+    }
+
+  private:
+    static_assert(static_cast<int>(meta::operators::op_new) <
+          static_cast<int>(meta::operators::op_comma));
+    static_assert(static_cast<int>(meta::operators::op_comma) -
+          static_cast<int>(meta::operators::op_new) + 1 == 44);
+
+    array<unsigned char, 44> ops_;
+    @*iterator-alias*@ aliases_;
+    meta::info ic_ = {};
+    meta::info adapted_ = {};
+
+    friend consteval void @*detect-adapted-ops*@(meta::info, @*detect-decls*@&);
+  };
+
+  template <typename T>
+  constexpr bool @*adapted-iter-can-deref*@ =                   // @*exposition only*@
+    requires(T const& x) { *x; };
+  template <typename T>
+  constexpr bool @*adapted-iter-can-eq*@ =                      // @*exposition only*@
+    requires(T const& x, T const& y) { { x == y } -> std::convertible_to<bool>; };
+  template <typename T>
+  constexpr bool @*adapted-iter-can-pre-incr*@ =                // @*exposition only*@
+    requires(T& x) { ++x; };
+  template <typename T>
+  constexpr bool @*adapted-iter-can-pre-decr*@ =                // @*exposition only*@
+    requires(T& x) { --x; };
+  template <typename T, typename DifferenceT>
+  constexpr bool @*adapted-iter-can-plus-eq*@ =                 // @*exposition only*@
+    requires(T& x, DifferenceT n) { x += n; };
+  template<typename T, typename DifferenceT>
+  constexpr bool @*adapted-iter-can-subtract*@ =                // @*exposition only*@
+    requires (T const& x, T const& y) {
+      {x - y} -> std::convertible_to<DifferenceT>;
+    };
+  template<typename T>
+  constexpr bool @*adapted-iter-can-subtract-unknown-result*@ = // @*exposition only*@
+    requires (T const& x, T const& y) {
+      {x - y};
+    };
+  template<typename T>
+  constexpr bool @*adapted-iter-can-equals*@ =                  // @*exposition only*@
+    requires (T const& x, T const& y) {
+      {x == y} -> std::convertible_to<bool>;
+    };
+  template<typename T>
+  constexpr bool @*adapted-iter-can-spaceship*@ =               // @*exposition only*@
+    requires (T const& x, T const& y) {
+      {x <=> y};
+    };
+
+  template <typename T>
+  using @*adapted-iter-deref-result*@ =                         // @*exposition only*@
+    decltype(*std::declval<T const&>());
+  template <typename T>
+  using @*adapted-iter-subtract-result*@ =                      // @*exposition only*@
+    decltype(std::declval<T const&>() - std::declval<T const&>());
+
+  consteval void @*check-for-required-operators*@(              // @*exposition only*@
+    meta::info ic, @*detect-decls*@ const& decls);
+
+  consteval meta::token_sequence @*iterator-interface-impl*@(   // @*exposition only*@
+    meta::info ic, meta::info ref, meta::info vt,
+    meta::info ptr, meta::info dt, meta::info t,
+    meta::info adapted, @*detect-decls*@& has_op) {
+    auto const& aliases = has_op.aliases();
+
+    // nested types
+    if (ic == ^^output_iterator_tag)
+      ptr = ^^void;
+
+    auto tokens = ^^{ public: };
+
+    if (!aliases.reference.alias || !aliases.reference.defined_by_user)
+      tokens += ^^{ using reference = $ref; };
+
+    if (!aliases.value_type.alias || !aliases.value_type.defined_by_user)
+      tokens += ^^{ using value_type = remove_const_t<$vt>; };
+
+    if (!aliases.pointer.alias || !aliases.pointer.defined_by_user)
+      tokens += ^^{ using pointer = $ptr; };
+
+    if (!aliases.difference_type.alias || !aliases.difference_type.defined_by_user)
+      tokens += ^^{ using difference_type = $dt; };
+
+    if (is_base_of_type(^^forward_iterator_tag, ic)) {
+      meta::info iter_cat;
+      if (!is_reference_type(ref)) {
+        iter_cat = ^^input_iterator_tag;
+      } else if (is_base_of_type(^^random_access_iterator_tag, ic)) {
+        iter_cat = ^^random_access_iterator_tag;
+        } else if (is_base_of_type(^^bidirectional_iterator_tag, ic)) {
+        iter_cat = ^^bidirectional_iterator_tag;
+      } else {
+        iter_cat = ^^forward_iterator_tag;
+      }
+      tokens += ^^{ using iterator_category = \(iter_cat); };
+    }
+
+    // operators
+    bool const is_random_access = is_base_of_type(^^random_access_iterator_tag, ic);
+    bool const is_bidirectional = is_base_of_type(^^bidirectional_iterator_tag, ic);
+
+    // operators from adapted iterator
+    bool const is_adapting = adapted != meta::info();
+    if (is_adapting) {
+      auto adapted_t = type_of(adapted);
+      bool const adapted_deref =
+        extract<bool>(substitute(^^@*adapted-iter-can-deref*@, {adapted_t}));
+      bool const adapted_equals =
+        extract<bool>(substitute(^^@*adapted-iter-can-equals*@, {adapted_t}));
+      bool const adapted_spaceship =
+        extract<bool>(substitute(^^@*adapted-iter-can-spaceship*@, {adapted_t}));
+      bool const adapted_plus_eq =
+        extract<bool>(substitute(^^@*adapted-iter-can-plus-eq*@, {adapted_t, dt}));
+      bool const adapted_pre_incr =
+        extract<bool>(substitute(^^@*adapted-iter-can-pre-incr*@, {adapted_t}));
+      bool const adapted_pre_decr =
+        extract<bool>(substitute(^^@*adapted-iter-can-pre-decr*@, {adapted_t}));
+      bool const adapted_subtract =
+        extract<bool>(substitute(^^@*adapted-iter-can-subtract*@, {adapted_t, dt}));
+
+      if (adapted_deref && !has_op(meta::operators::op_star)) {
+        tokens += ^^{
+          constexpr decltype(auto) operator*(this auto&& self) {
+            return *self.base_reference();
+          }
+        };
+        has_op.gained_op(meta::operators::op_star);
+      }
+      if (adapted_plus_eq && is_random_access &&
+          !has_op(meta::operators::op_plus_equals, @*op-params*@::t_n)) {
+        tokens += ^^{
+          constexpr $t& operator+=(difference_type n) {
+            base_reference() += n;
+            return *this;
+          }
+        };
+        has_op.gained_op(meta::operators::op_plus_equals, @*op-params*@::t_n);
+      }
+      if (adapted_pre_incr && !is_random_access &&
+          !has_op(meta::operators::op_plus_plus, @*op-params*@::pre)) {
+        tokens += ^^{
+          constexpr $t& operator++() {
+            ++base_reference();
+            return *this;
+          }
+        };
+        has_op.gained_op(meta::operators::op_plus_plus, @*op-params*@::pre);
+      }
+      if (adapted_pre_decr && !is_random_access && is_bidirectional &&
+          !has_op(meta::operators::op_minus_minus, @*op-params*@::pre)) {
+        tokens += ^^{
+          constexpr $t& operator--() {
+            --base_reference();
+            return *this;
+          }
+        };
+        has_op.gained_op(meta::operators::op_minus_minus, @*op-params*@::pre);
+      }
+      if (adapted_subtract && is_random_access &&
+          !has_op(meta::operators::op_minus, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr difference_type operator-($t lhs, $t rhs) {
+            return static_cast<$dt>(lhs.base_reference() - rhs.base_reference());
+          }
+        };
+        has_op.gained_op(meta::operators::op_minus, @*op-params*@::t_t);
+      }
+      if (adapted_equals && (ic != ^^output_iterator_tag) &&
+          !has_op(meta::operators::op_equals_equals, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr bool operator==($t const& lhs, $t const& rhs) {
+            return static_cast<bool>(lhs.base_reference() == rhs.base_reference());
+          }
+        };
+        has_op.gained_op(meta::operators::op_equals_equals, @*op-params*@::t_t);
+      }
+      if (adapted_spaceship && is_random_access &&
+          !has_op(meta::operators::op_spaceship, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr auto operator<=>($t const& lhs, $t const& rhs) {
+            return lhs.base_reference() <=> rhs.base_reference();
+          }
+        };
+        has_op.gained_op(meta::operators::op_spaceship, @*op-params*@::t_t);
+      }
+    }
+
+    if ((ptr != ^^void) && is_reference_type(ref) &&
+        !has_op(meta::operators::op_arrow)) {
+      tokens += ^^{
+        constexpr auto operator->(this auto&& self) {
+          return boost::stl_interfaces::detail::make_pointer<pointer, reference>(*self);
+        }
+      };
+    }
+
+    if (has_op(meta::operators::op_plus_equals)) {
+      if (!has_op(meta::operators::op_square_brackets, @*op-params*@::t_n)) {
+        tokens += ^^{
+          constexpr reference operator[](difference_type n) const {
+            auto retval = *this;
+            retval += n;
+            return *retval;
+          }
+        };
+      }
+      if (!has_op(meta::operators::op_plus_plus, @*op-params*@::pre)) {
+        tokens += ^^{
+          constexpr $t& operator++() {
+            return *this += difference_type(1);
+          }
+        };
+        has_op.gained_op(meta::operators::op_plus_plus, @*op-params*@::pre);
+      }
+      if (!has_op(meta::operators::op_minus_minus, @*op-params*@::pre)) {
+        tokens += ^^{
+          constexpr $t& operator--() {
+            return *this += -difference_type(1);
+          }
+        };
+      }
+      if (!has_op(meta::operators::op_minus_equals, @*op-params*@::t_n)) {
+        tokens += ^^{
+          constexpr $t& operator-=(difference_type n) {
+            return *this += -n;
+          }
+        };
+        has_op.gained_op(meta::operators::op_minus_minus, @*op-params*@::t_n);
+      }
+      if (!has_op(meta::operators::op_plus, @*op-params*@::t_n)) {
+        tokens += ^^{
+          friend constexpr $t operator+($t it, $t::difference_type n)
+            { return it += n; }
+        };
+      }
+      if (!has_op(meta::operators::op_plus, @*op-params*@::n_t)) {
+        tokens += ^^{
+          friend constexpr $t operator+($t::difference_type n, $t it)
+            { return it += n; }
+        };
+      }
+      if (!has_op(meta::operators::op_minus, @*op-params*@::t_n)) {
+        tokens += ^^{
+          friend constexpr $t operator-($t it, $t::difference_type n)
+            { return it += -n; }
+        };
+      }
+      if (has_op(meta::operators::op_minus) &&
+          !has_op(meta::operators::op_spaceship, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr auto operator<=>($t lhs, $t rhs) {
+            difference_type const diff = lhs - rhs;
+            return diff < difference_type(0) ? strong_ordering::less :
+              difference_type(0) < diff ? strong_ordering::greater :
+              strong_ordering::equal;
+            }
+        };
+      }
+      if (!has_op(meta::operators::op_equals_equals, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr bool operator==($t lhs, $t rhs)
+            { return (lhs - rhs) == 0; }
+        };
+      }
+      if (has_op(meta::operators::op_equals_equals) &&
+          !has_op(meta::operators::op_exclamation_equals, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr bool operator!=($t lhs, $t rhs)
+            { return !(lhs == rhs); }
+        };
+      }
+      if (has_op(meta::operators::op_minus) &&
+          !has_op(meta::operators::op_less, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr bool operator<($t lhs, $t rhs)
+            { return (lhs - rhs) < difference_type(0); }
+        };
+      }
+      if (has_op(meta::operators::op_minus) &&
+          !has_op(meta::operators::op_less_equals, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr bool operator<=($t lhs, $t rhs)
+            { return (lhs - rhs) <= difference_type(0); }
+        };
+      }
+      if (has_op(meta::operators::op_minus) &&
+          !has_op(meta::operators::op_greater, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr bool operator>($t lhs, $t rhs)
+            { return (lhs - rhs) > difference_type(0); }
+        };
+      }
+      if (has_op(meta::operators::op_minus) &&
+          !has_op(meta::operators::op_greater_equals, @*op-params*@::t_t)) {
+        tokens += ^^{
+          friend constexpr bool operator>=($t lhs, $t rhs)
+            { return (lhs - rhs) >= difference_type(0); }
+        };
+      }
+    }
+
+    @*check-for-required-operators*@(ic, has_op);
+
+    if (!has_op(meta::operators::op_plus_plus, @*op-params*@::post)) {
+      if (ic == ^^input_iterator_tag) {
+        tokens += ^^{
+          constexpr void operator++(int) { ++*this; }
+        };
+      } else {
+        tokens += ^^{
+          constexpr $t operator++(int) {
+            auto retval = *this;
+            ++*this;
+            return retval;
+          }
+        };
+      }
+    };
+
+    if (is_bidirectional &&
+        !has_op(meta::operators::op_minus_minus, @*op-params*@::post)) {
+      tokens += ^^{
+        constexpr $t operator--(int) {
+          auto retval = *this;
+          --*this;
+          return retval;
+        }
+      };
+    }
+
+    return tokens;
+  }
+
+  consteval void @*detect-adapted-ops*@(                        // @*exposition only*@
+    meta::info adapted, @*detect-decls*@& decls) {
+    auto& aliases = decls.aliases_;
+    auto adapted_t = type_of(adapted);
+    if (!aliases.reference.alias) {
+      bool const adapted_deref =
+        extract<bool>(substitute(^^@*adapted-iter-can-deref*@, {adapted_t}));
+      if (adapted_deref) {
+        aliases.reference = {
+          dealias(substitute(^^@*adapted-iter-deref-result*@, {adapted_t})),
+          false
+        };
+      }
+    }
+    if (!aliases.difference_type.alias) {
+      bool const adapted_subtract = extract<bool>(
+        substitute(^^@*adapted-iter-can-subtract-unknown-result*@, {adapted_t}));
+      if (adapted_subtract) {
+        aliases.difference_type = {
+          dealias(substitute(^^@*adapted-iter-subtract-result*@, {adapted_t})),
+          false
+        };
+      }
+    }
+  }
+
+  consteval bool @*valid-iter-concept*@(meta::info ic);  // @*exposition only*@
+
+  template<bool Proxy>
+  struct @*iterator-interface-t*@ {                             // @*exposition only*@
+    consteval @*iterator-interface-t*@() = default;
+    consteval @*iterator-interface-t*@(string_view adapted_name) :
+      adapted_name_(adapted_name)
+        {}
+    consteval @*iterator-interface-t*@(u8string_view adapted_name) :
+      u8_adapted_name_(adapted_name)
+        {}
+
+    consteval meta::token_sequence inject_members(meta::info t) const {
+      @*detect-decls*@ decls(t, adapted_name_, u8_adapted_name_);
+      auto const ic = decls.iterator_concept();
+      auto const adapted = decls.adapted();
+      if (!@*valid-iter-concept*@(ic)) {
+        throw invalid_argument("Invalid or missing iterator_concept; must be "
+                               "one of std::*_iterator_tag.");
+      }
+      if (adapted != meta::info())
+        @*detect-adapted-ops*@(adapted, decls);
+
+      auto const& aliases = decls.aliases();
+      meta::info reference = *aliases.reference.alias;
+      meta::info value_type =
+        aliases.value_type.alias ? *aliases.value_type.alias : remove_reference(reference);
+      meta::info pointer = aliases.pointer.alias ?
+        *aliases.pointer.alias :
+        (Proxy ? substitute(^^proxy_arrow_result, {reference}) : add_pointer(value_type));
+      meta::info difference_type =
+        aliases.difference_type.alias ? *aliases.difference_type.alias : ^^ptrdiff_t;
+      return @*iterator-interface-impl*@(
+        ic, reference, value_type, pointer, difference_type, t, adapted, decls);
+    }
+
+  private:
+    string_view adapted_name_ = {};
+    u8string_view u8_adapted_name_ = {};
+  };
+
+  struct iterator_interface : @*iterator-interface-t*@<false>
+  {
+    consteval iterator_interface() = default;
+    consteval iterator_interface(string_view adapted_name) :
+      @*iterator-interface-t*@<false>(adapted_name)
+        {}
+    consteval iterator_interface(u8string_view adapted_name) :
+      @*iterator-interface-t*@<false>(adapted_name)
+        {}
+  };
 }
 ```
 
-[1]{.pnum} In addition to the constraints specified above, each template
-parameter called `D`, `D1`, or `D2` in subclause [iterator.interface.tmpl]
-must be derived from an instantiation of `iterator_interface`.
+[1]{.pnum} The exposition-only function `@*check-for-required-operators*@`
+checks that the user has implemented all the required operations associated
+with an iterator's iterator concept.
 
-[2]{.pnum} The nested type `iterator_category` is defined if and only if
-`IteratorConcept` is derived from `forward_iterator_tag`.  In that case,
-`iterator_category` is defined as follows:
+`consteval void @*check-for-required-operators*@(meta::info ic, @*detect-decls*@ const& decls);`
 
-- [2.1]{.pnum} If `is_reference_v<ReferenceType>` is `false`,
-  `iterator_category` denotes `input_iterator_tag`.
+[2]{.pnum} *Effects*: Given the reflection of the iterator concept `ic`,
+checks that all of the required operations associated with `ic` have been
+detected, based on the state of `decls`.  If any operation is found not to be
+detected, an exception is thrown.  Implementations are encouraged to provide a
+message in the thrown exception that includes the iterator concept that is in
+use, and which specific operation was undetected.
 
-- [2.2]{.pnum} Otherwise, if `derived_from<IteratorConcept,
-  random_access_iterator_tag>` is `true`, `iterator_category` denotes
-  `random_access_iterator_tag`.
+[3]{.pnum} *Throws*: `invalid_argument` if a required operation has not been
+detected.
 
-- [2.3]{.pnum} Otherwise, if `derived_from<IteratorConcept,
-  bidirectional_iterator_tag>` is `true`, `iterator_category` denotes
-  `bidirectional_iterator_tag`.
+[4]{.pnum} The exposition-only function `@*valid-iter-concept*@` checks for
+the validity of the given reflection of an iterator's iterator concept type.
 
-- [2.4]{.pnum} Otherwise, `iterator_category` denotes `forward_iterator_tag`.
+`consteval bool @*valid-iter-concept*@(meta::info ic);`
 
+[5]{.pnum} *Returns*: `true` iff `ic` is a reflection of one of
+`input_iterator_tag`, `output_iterator_tag`, `forward_iterator_tag`,
+`bidirectional_iterator_tag`, `random_access_iterator_tag`, or
+`contiguous_iterator_tag`.
+
+X.X.X.4 Class `proxy_iterator_interface` [iterator.interface.proxy]
+
+```c++
+struct proxy_iterator_interface : @*iterator-interface-t*@<true>
+{
+  consteval proxy_iterator_interface() = default;
+  consteval proxy_iterator_interface(string_view adapted_name) :
+    @*iterator-interface-t*@<true>(adapted_name)
+      {}
+  consteval proxy_iterator_interface(u8string_view adapted_name) :
+    @*iterator-interface-t*@<true>(adapted_name)
+      {}
+};
+```
 :::
 
 Add a new feature-test macro `__cpp_lib_iterator_interface`, with value
