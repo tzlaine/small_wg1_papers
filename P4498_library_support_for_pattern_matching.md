@@ -368,7 +368,20 @@ the current state as a constant template parameter (`State` above).
 
 Note that the type returned by `index` must be compatible with the first
 template parameter of `get` (the same type, implicitly convertible, or
-comparable).
+comparable).  More formaly, the index type must be usable in a `switch`, and
+`static_cast<IndexType>(Idx)`, for the type `Idx` used in [`0`,
+`alternernatives.size()`), must be well-formed.  That is, the following is
+required to be well-formed:
+
+```cpp
+using traits = alternative_traits</*...*/>;
+switch (auto idx = traits::index(subject)) {
+  using index_type = decltype(idx);
+  case static_cast<index_type>(0): ;
+  // ...
+  case static_cast<index_type>(traits::alternatives.size() - 1): ;
+}
+```
 
 Everything in this specialization is required for a type that uses the closed
 protocol for `std::alternative_traits`, except `state`; `state` is optional.
