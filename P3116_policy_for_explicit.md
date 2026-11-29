@@ -1,7 +1,7 @@
 ---
 title: "Policy for `explicit`"
-document: P3116R0
-date: 2024-02-05
+document: P3116R1
+date: today
 audience:
   - LEWG
   - LWG
@@ -15,7 +15,13 @@ monofont: "DejaVu Sans Mono"
 
 # Changelog
 
-Initial revision.
+## Changes since R0
+
+Address comments from the last LEWG discussion:
+
+- Add explanation of which implicit conversions are "desirable".
+- Add suggested poll from previous discussion.
+- Add section about multiargument constructors.
 
 # Motivation
 
@@ -77,11 +83,11 @@ to those categories.
   for the reasons outlined below, in the section on the `[ranges]` clause.
 
 - The conditional use of `explicit` with multi-parameter `span` constructors.
-  As described in [@P1976R2], the conditional use of `explicit` is intended to
-  make it less likely for the user to write UB into their code when
-  constructing a non-`dynamic_extent` `span` from a pointer and size or a pair
-  of iterators.  This also seems like a fairly particular use of `explicit`,
-  ill-suited to be turned into a broad rule.
+  As described in [@P1976R2]{.title}, the conditional use of `explicit` is
+  intended to make it less likely for the user to write UB into their code
+  when constructing a non-`dynamic_extent` `span` from a pointer and size or a
+  pair of iterators.  This also seems like a fairly particular use of
+  `explicit`, ill-suited to be turned into a broad rule.
 
 - The use of `explicit` on select conversion operators in classes in `[time]`.
   The usage there is to make an explicit conversion possible with a cast,
@@ -323,8 +329,7 @@ constexpr explicit stride_view(V base, range_difference_t<V> stride);
 ```
 
 This differs from other templates in the standard.  There is an associated
-paper [@P2711R1]: Making multi-param constructors of views explicit, which was
-discussed at the Kona 2022 meeting.
+paper [@P2711R1]{.title}, which was discussed at the Kona 2022 meeting.
 
 The intention here is to eliminate the difference in user code between a
 single- and multi-argument call to one of these view's constructors.  If
@@ -472,6 +477,34 @@ template<class F>
   explicit packaged_task(F&& f);
 ```
 
+## A discussion about multiargument constructors
+
+Above, views are given explicit constructors, even when these constructors
+take multiple arguments.  This is the exception, to say the least.  The
+intention of the `explict` keyword is to render implicit conversions, which
+only single-argument constructors enable, explicit.  The use of `explicit` in
+nullary and multi-argument constructors is mostly about documentation (in the
+case of nullary constructors, e.g. those of tag types), and consistency with
+unary constructors (in the multi-argument constructor case, e.g. views).
+Multi-argument constructors do not participate in the language's implicit
+conversion rules.
+
+Multiargument constructors do not need `explicit`.  The `std` views represent
+an exception to this, but it seems under-motivated.  The author of
+[@P2711R1]{.title} stated as much during discussions of the paper in Kona
+2022.  However, LEWG may wish to discuss further the addition of `explicit` to
+multiargument constructors.
+
+## A possible poll about copy and move constructors
+
+The last time this paper was discussed, one participant suggested the
+following poll:
+
+**POLL: The policy on copy and move constructors should be that those ctors
+are not marked explicit.**
+
+The LEWG chairs may wish to take this up in the next policy discussion.
+
 ## (3) A survey of the status quo for this topic, in the wider C++ community.
 
 I did not look at this in any depth.  Anecdotally, it seems very common to use
@@ -503,19 +536,20 @@ only between types that are fundamentally the same (such as `float` and
 construct it).  Example: `constexpr explicit vector(size_type n, const
 Allocator& = Allocator());` (see [vector.cons]).
 
-3. Place `explicit` on tag types, to force the spelling of the tag type at the
-point of its construction.  Example: `explicit unexpect_t() = default`, which
-prevents using `unexpect_t` by simply writing `{}` when calling a function
-that takes an `unexpect_t` at that argument position.
+3. Place `explicit` on tag types' constructors, to force the spelling of the
+tag type at the point of its construction.  Example: `explicit unexpect_t() =
+default`, which prevents using `unexpect_t` by simply writing `{}` when
+calling a function that takes an `unexpect_t` at that argument position.
 
 ## (6) Proposed changes to the wording of SD-9.
 
 Append to "List of Standard Library Policies" section of SD-9:
 
-X.   (P3116) Place `explicit` on `bool` conversion operators.
+X. (P3116) Place `explicit` on `bool` conversion operators.
 
 X+1. (P3116) Place `explicit` on constructors that may be called with a single
      argument, when implicit conversion from that single argument is
-     undesirable.
+     undesirable.  Implicit conversions between types that are not
+     fundamentally the same are undesirable.
 
 X+2. (P3116) Place `explicit` on nullary constructors of tag types.
