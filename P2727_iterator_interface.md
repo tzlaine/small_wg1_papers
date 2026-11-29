@@ -1,6 +1,6 @@
 ---
 title: "`std::iterator_interface`"
-document: P2727R6
+document: P2727R5
 date: 2022-06-18
 audience:
   - LEWG
@@ -43,10 +43,6 @@ reflector discussion:
 - Wording.
 
 ## Changes since R4
-
-- Minor pre-LWG wording fixes.  Thanks to Steve Downy for pointing them out!
-
-## Changes since R5
 
 - Complete re-design, based on C++29 reflection proposals.
 
@@ -588,7 +584,7 @@ much of what was user-provided before can now be detected.
 
 ::: tonytable
 
-### Previous CRTP apporach (R5)
+### Previous CRTP apporach (R4)
 ```cpp
 template<typename Pred>
 struct filtered_int_iterator :
@@ -599,7 +595,7 @@ struct filtered_int_iterator :
     // ...
 ```
 
-## Metaclass-approach (R6)
+## Metaclass-approach (R5)
 ```cpp
 template<typename Pred>
 struct [[=boost::stl_interfaces::iterator_interface()]] filtered_int_iterator
@@ -661,7 +657,7 @@ as the user had to write to use `iterator_interface` to begin with.  This code
 is also easy to forget to add, and easily drifts away from the template-id
 used for the base class when the user makes changes.
 
-As of the R6 design, this `using` declaration is unnecessary.
+As of the R5 design, this `using` declaration is unnecessary.
 
 ## No more free operator overloads
 
@@ -670,7 +666,7 @@ overloads for operators `+`, `-`, `<=>`, `<`, `<=`, `>`, `>=`, and `==`.  They
 could not be hidden friends because they had to remain templates in order for
 their constraints to operate; their constraints were in terms of the
 availability of certain operations, all of which were not known within the
-class definition, due to the use of CRTP.  As of the R6 design, these
+class definition, due to the use of CRTP.  As of the R5 design, these
 operations can all become hidden friends.  This reduces the disagnostic spam
 when an overload of one of the operators above fails name resolution.
 
