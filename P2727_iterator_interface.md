@@ -1,7 +1,7 @@
 ---
 title: "`std::iterator_interface`"
 document: P2727R5
-date: 2022-06-18
+date: today
 audience:
   - LEWG
   - LWG
