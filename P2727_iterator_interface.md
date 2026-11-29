@@ -1,6 +1,6 @@
 ---
 title: "`std::iterator_interface`"
-document: D2727R6
+document: P2727R6
 date: 2022-06-18
 audience:
   - LEWG
