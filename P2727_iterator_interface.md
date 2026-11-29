@@ -222,7 +222,7 @@ private:
 
 ### After
 ```c++
-struct [[=boost::stl_interfaces::iterator_interface()]] repeated_chars_iterator
+struct [[=std::iterator_interface()]] repeated_chars_iterator
 {
     using iterator_concept = std::random_access_iterator_tag;
     using reference = char;
@@ -588,7 +588,7 @@ much of what was user-provided before can now be detected.
 ```cpp
 template<typename Pred>
 struct filtered_int_iterator :
-    boost::stl_interfaces::iterator_interface<
+    std::iterator_interface<
         std::forward_iterator_tag,
         int>
 {
@@ -598,7 +598,7 @@ struct filtered_int_iterator :
 ## Metaclass-approach (R5)
 ```cpp
 template<typename Pred>
-struct [[=boost::stl_interfaces::iterator_interface()]] filtered_int_iterator
+struct [[=std::iterator_interface()]] filtered_int_iterator
 {
     using iterator_concept = std::forward_iterator_tag;
 
@@ -1115,7 +1115,7 @@ consteval meta::token_sequence @*iterator-interface-impl*@(   // @*exposition on
       !has_op(meta::operators::op_arrow)) {
     tokens += ^^{
       constexpr auto operator->(this auto&& self) {
-        return boost::stl_interfaces::detail::make_pointer<pointer, reference>(*self);
+        return addressof(*self);
       }
     };
   }
@@ -1934,7 +1934,7 @@ namespace std {
         !has_op(meta::operators::op_arrow)) {
       tokens += ^^{
         constexpr auto operator->(this auto&& self) {
-          return boost::stl_interfaces::detail::make_pointer<pointer, reference>(*self);
+          return addressof(*self);
         }
       };
     }
