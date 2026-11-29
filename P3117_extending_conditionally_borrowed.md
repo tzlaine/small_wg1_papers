@@ -1,10 +1,10 @@
 ---
 title: "Extending Conditionally Borrowed"
-document: P3117R1
+document: P3117R2
 date: today
 audience:
-  - SG-9
   - LEWG
+  - LWG
 author:
   - name: Zach Laine
     email: <whatwasthataddress@gmail.com>
@@ -23,6 +23,11 @@ monofont: "DejaVu Sans Mono"
 
 - Remove changes for all views except `transform_view`.
 - Completely change the strategy of the changes for maximum ABI compatibility.
+
+## Changes since R1
+
+- Wording.
+- Performance measurement.
 
 # Motivation
 
@@ -247,4 +252,61 @@ implementation was very straightforward.
 
 # Costs versus benefits
 
-TODO: No real change expected; run the perf tests to be sure.
+This is a small but persistent overhead to the change proposed in this paper.
+These are measurements in nanoseconds, using GCC 15 built with -O3 on x86:
+
++------------+---------+---------+---------+---------+---------+---------+
+| Run \ `N`  |10       |100      |1000     |10000    |100000   |1000000  |
++============+:=======:+:=======:+:=======:+:=======:+:=======:+:=======:+
+| Status Quo |2        |6        |59       |661      |5682     |126445   |
++------------+---------+---------+---------+---------+---------+---------+
+| P3117      |2        |7        |61       |663      |5679     |126282   |
++------------+---------+---------+---------+---------+---------+---------+
+
+# Wording
+
+In `[ranges.syn]`:
+
+Just before `namespace views { inline constexpr unspecified transform = @*unspecified*@; }`, add:
+
+::: add
+> ```
+>  template<class V, class F>
+>    constexpr bool enable_borrowed_range<transform_view<V>> =
+>      enable_borrowed_range<V> && @*tidy-func*@<F>;
+> ```
+:::
+
+Just after `namespace views { inline constexpr unspecified transform = @*unspecified*@; }`, add:
+
+::: add
+> ```
+>  template<class F>
+>    using tidy-func =    // @*exposition only*@
+>      is_empty_v<F> && is_trivially_default_constructible_v<F> && is_trivially_destructible_v<F>;
+> ```
+:::
+
+In `[range.transform.iterator]`:
+
+```diff
+    constexpr decltype(auto) operator*() const
+      noexcept(noexcept(invoke(*parent_->fun_, *current_))) {
+-      return invoke(*parent_->fun_, *current_);
++      if constexpr (@*tidy-func*@<F>)
++        return std::invoke(F{}, *current_);
++      else
++        return invoke(*parent_->fun_, *current_);
+    }
+```
+
+```diff
+    constexpr decltype(auto) operator[](difference_type n) const
+      requires random_access_range<Base> {
+-      return invoke(*parent_->fun_, current_[n]);
++      if constexpr (@*tidy-func*@<F>)
++        return invoke(F{}, current_[n]);
++      else
++        return invoke(*parent_->fun_, current_[n]);
+    }
+```
